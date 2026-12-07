@@ -105,8 +105,15 @@ def prep(d, p):
     d["ext"] = (d.Close - lvl) / atr                                    # extension above level, ATR
     d["base"] = (d.High.rolling(10).max().shift(1) - d.Low.rolling(10).min().shift(1)) / atr
     s50, s200 = d.Close.rolling(50).mean(), d.Close.rolling(200).mean()
-    sig = ((d.Close > lvl) & (d.vol_x >= p["vol"]) & (d.turn >= p["turn"]) & (d.pos >= 1 - p["top"] / 100)
-           & (d.ext <= p["maxext"]) & (d.base <= p["base"]))
+    d["contr"] = tr.rolling(5).mean() / tr.rolling(20).mean()          # < 1 = daily ranges tightening
+    brk = ((d.Close > lvl) & (d.vol_x >= p["vol"]) & (d.pos >= 1 - p["top"] / 100) & (d.ext <= p["maxext"]))
+    if p["stage"].startswith("Near"):      # coiling just below the level, not broken yet
+        sig = (d.Close <= lvl) & (-d.ext <= p["near"]) & (d.contr <= p["contr"])
+    elif p["stage"].startswith("Fresh"):   # first close above the level
+        sig = brk & (d.Close.shift(1) <= lvl.shift(1))
+    else:
+        sig = brk
+    sig = sig & (d.turn >= p["turn"]) & (d.base <= p["base"])
     if p["trend"]:
         sig &= (s50 > s200) & (s50 > s50.shift(10))
     d["sig"] = sig.fillna(False)
@@ -157,19 +164,46 @@ def run(symbols, p):
     for sym in symbols:
         try:
             d = raw[sym + ".NS"].dropna()
+            now = pd.Timestamp.now(tz="Asia/Kolkata")
+            if p["done_only"] and d.index[-1].date() == now.date() and now.hour * 60 + now.minute < 945:
+                d = d.iloc[:-1]  # drop today's unfinished candle (market closes 15:30 IST)
             if len(d) < max(p["lb"], 200) + 20:
                 continue
             d = prep(d, p)
             trades += run_trades(d, sym, p)
             r = d.iloc[-1]
             if r.sig:
+                ref = r.level if p["stage"].startswith("Near") else r.Close  # buy-above level for setups
                 scan.append({"Symbol": sym, "Date": d.index[-1].date(), "Close": round(r.Close, 2),
-                             "Level": round(r.level, 2), **{f: r[f] for f in FEATS},
-                             "Stop": round(r.Close - p["stop_atr"] * r.atr, 2),
-                             "Target": round(r.Close + p["tgt_r"] * p["stop_atr"] * r.atr, 2)})
+                             "Level": round(r.level, 2), "To level %": round((r.level / r.Close - 1) * 100, 2),
+                             **{f: r[f] for f in FEATS},
+                             "Stop": round(ref - p["stop_atr"] * r.atr, 2),
+                             "Target": round(ref + p["tgt_r"] * p["stop_atr"] * r.atr, 2)})
         except Exception:
             continue
     return pd.DataFrame(scan), pd.DataFrame(trades)
+
+
+def live_check(rows):
+    """15-min data: is price above the level right now, and is today's volume running ahead of normal
+    for this time of day? rows = DataFrame(Symbol, Level)."""
+    raw = yf.download([s + ".NS" for s in rows.Symbol], period="10d", interval="15m",
+                      group_by="ticker", auto_adjust=True, progress=False, threads=True)
+    out = []
+    for _, r in rows.iterrows():
+        try:
+            d = raw[r.Symbol + ".NS"].dropna()
+            day = np.array(d.index.date)
+            td, past = d[day == day[-1]], d[day != day[-1]]
+            t = d.index[-1].time()
+            pv = past[np.array(past.index.time) <= t].groupby(past.index.date[np.array(past.index.time) <= t]).Volume.sum().mean()
+            out.append({"Symbol": r.Symbol, "LTP": round(td.Close.iloc[-1], 2), "Day high": round(td.High.max(), 2),
+                        "Live above level": bool(td.Close.iloc[-1] > r.Level),
+                        "Live rel vol": round(td.Volume.sum() / pv, 2) if pv else np.nan,
+                        "As of": str(t)[:5]})
+        except Exception:
+            out.append({"Symbol": r.Symbol})
+    return pd.DataFrame(out)
 
 
 def chain_columns(scan, n):
@@ -205,6 +239,10 @@ lb = c2.number_input("Lookback period (sessions)", 10, 250, 55)
 vol = c1.number_input("Minimum volume (x avg)", 0.5, 10.0, 1.5, 0.1)
 turn = c2.number_input("Min. daily turnover (INR cr.)", 0.0, 1000.0, 1.0, 0.5)
 custom = st.text_input("Custom symbols (comma separated)", "RELIANCE,TCS,INFY") if uni == "Custom" else ""
+stage = st.radio("Breakout stage", ["Near breakout (setup)", "Fresh breakout (day 1)", "Any breakout"], horizontal=True,
+                 help="Near = tight and coiling just under the level (buy-above watchlist). "
+                      "Fresh = first close above the level. Any = every close above it.")
+done_only = st.checkbox("Use last completed session only (ignore today's unfinished candle)", True)
 
 with st.expander("Backtest settings", True):
     a, b = st.columns(2)
@@ -218,15 +256,17 @@ with st.expander("Backtest settings", True):
 with st.expander("More filters", True):
     a, b = st.columns(2)
     top = a.number_input("Close in top (% of range)", 5, 100, 35)
-    maxext = b.number_input("Maximum extension (ATR)", 0.0, 10.0, 1.5, 0.1)
+    maxext = b.number_input("Maximum extension above level (ATR)", 0.0, 10.0, 1.0, 0.1)
     base = a.number_input("10-session base width (max ATR)", 1.0, 50.0, 8.0, 0.5)
+    near = b.number_input("Near stage: max distance below level (ATR)", 0.1, 5.0, 1.0, 0.1)
+    contr = a.number_input("Near stage: range contraction (5d / 20d, max)", 0.2, 2.0, 0.9, 0.05)
     trend = st.checkbox("Require rising 50-session average above the 200-session average", True)
 
 use_chain = st.checkbox("Add option-chain confirmation (NSE; may be blocked on cloud servers)")
 max_chain = st.slider("Max stocks for option chain", 3, 30, 10) if use_chain else 0
 
 P = dict(lb=lb, vol=vol, turn=turn, hold=hold, stop_atr=stop_atr, tgt_r=tgt_r, cost=cost,
-         top=top, maxext=maxext, base=base, trend=trend)
+         top=top, maxext=maxext, base=base, trend=trend, stage=stage, done_only=done_only, near=near, contr=contr)
 
 if st.button("Run scan", type="primary"):
     syms = [x.strip().upper() for x in custom.split(",") if x.strip()] if uni == "Custom" else universe(uni)
@@ -235,6 +275,7 @@ if st.button("Run scan", type="primary"):
     if use_chain and not scan.empty:
         scan = chain_columns(scan, max_chain)
     st.session_state["res"] = (scan, trades, len(syms))
+    st.session_state.pop("live", None)
 
 if "res" in st.session_state:
     scan, trades, n = st.session_state["res"]
@@ -243,16 +284,21 @@ if "res" in st.session_state:
     for col, (k, v) in zip(st.columns(len(sm)), sm.items()):
         col.metric(k, v)
 
-    st.subheader(f"Today's breakouts ({len(scan)} of {n} stocks)")
+    st.subheader(f"Candidates: {len(scan)} of {n} stocks")
     if scan.empty:
         st.info("No stock passes all filters on the latest session. Loosen the filters and run again.")
     else:
+        if st.button("Live check now (15-min data)"):
+            with st.spinner("Fetching intraday data..."):
+                st.session_state["live"] = live_check(scan[["Symbol", "Level"]])
         rows = []
         for _, r in scan.iterrows():
             m = summary(past_matches(trades, r, mode, same)) if len(trades) else {}
             rows.append({"Matches": m.get("Trades"), "Hist win %": m.get("Win %"),
                          "Hist avg R": m.get("Avg R"), "Hist avg ret %": m.get("Avg ret %")})
         out = pd.concat([scan.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
+        if st.session_state.get("live") is not None:
+            out = out.merge(st.session_state["live"], on="Symbol", how="left")
         out["pos"] = (out["pos"] * 100).round(0)
         out[["vol_x", "ext", "base"]] = out[["vol_x", "ext", "base"]].round(2)
         out = out.rename(columns={"vol_x": "Vol x avg", "ext": "Ext (ATR)", "base": "Base (ATR)",
